@@ -123,32 +123,49 @@ extern void (*platform_pm_register_callback_func_with_priority)(void *cb_func,
 
 #endif
 
+/* Set when a wakeup count did not grow, fails the command that printed it */
+static bool pm_dlps_missed;
+
 /* Print the number of times the system came out of a low power state. With
- * PCK-600 the kernel idle enters DLPS on its own, so the count has to grow
- * from one print to the next, otherwise the system did not enter DLPS.
+ * PCK-600 the kernel idle enters DLPS on its own, so a count that did not grow
+ * since the last print means the system did not enter DLPS in between.
  */
-#if defined(CONFIG_REALTEK_BEE_HAS_PCK600)
-static void pm_test_print_wakeup_count(void)
+static void pm_test_show_wakeup_count(bool dlps_expected)
 {
+#if defined(CONFIG_REALTEK_BEE_HAS_PCK600)
 	static uint32_t last_count;
-	static bool have_last;
 	uint32_t count = pck600_system_get_wakeup_count(NULL);
 
-	printf("[%lld] wakeup_count=%d\n", k_uptime_get(), count);
+	printf("[%lld] wakeup_count=%u\n", k_uptime_get(), count);
 
-	if (have_last && count <= last_count) {
-		printf("[%lld] wakeup_count %u not above %u: no DLPS, FAIL\n", k_uptime_get(), count,
-		       last_count);
+	if (dlps_expected && count <= last_count) {
+		pm_dlps_missed = true;
+		printf("[%lld] FAIL: no DLPS since wakeup count %u\n", k_uptime_get(), last_count);
 	}
 
 	last_count = count;
-	have_last = true;
-}
 #else
+	ARG_UNUSED(dlps_expected);
+#endif
+}
+
 static inline void pm_test_print_wakeup_count(void)
 {
+	pm_test_show_wakeup_count(true);
 }
-#endif
+
+/* For a peripheral that needs its clock, and so the system, on while it runs */
+static inline void pm_test_print_wakeup_count_awake(void)
+{
+	pm_test_show_wakeup_count(false);
+}
+
+/* First print of a command, the system has to sleep between two commands */
+static inline void pm_test_start(void)
+{
+	pm_dlps_missed = false;
+	pm_test_print_wakeup_count();
+}
 
 /* Device declarations */
 
@@ -305,7 +322,7 @@ int main(void)
 #if defined(CONFIG_REALTEK_BEE_HAS_PCK600)
 	debug_port_aon_output(DEBUG_PCK600_OUTPUT_TO_VPON_PPU, ENABLE);
 #endif
-	pm_test_print_wakeup_count();
+	pm_test_print_wakeup_count_awake();
 
 #if defined(BEE_PM_TEST_DLPS_CB)
 	k_sem_init(&pm_app_sem, 0, 1);
@@ -520,7 +537,7 @@ static void counter_top_cb(const struct device *dev, void *user_data)
 	pm_counter_elapsed_ms = now_ms - *pre_sys_time_ms;
 
 	printf("top_handler\n");
-	pm_test_print_wakeup_count();
+	pm_test_print_wakeup_count_awake();
 	printf("[%lld] trigger handler after %lldms\n", now_ms, now_ms - *pre_sys_time_ms);
 
 #if defined(BEE_PM_TEST_DLPS_CB)
@@ -536,7 +553,7 @@ static int shell_pm_test_counter(const struct shell *sh, size_t argc, char **arg
 {
 	ARG_UNUSED(sh);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #ifdef CONFIG_COUNTER
 	struct counter_top_cfg top_cfg;
@@ -578,7 +595,9 @@ static int shell_pm_test_counter(const struct shell *sh, size_t argc, char **arg
 
 	/* -1ms means the callback never came */
 	printf("[%lld] counter test %s: %lldms, %lldms expected\n", k_uptime_get(),
-	       pm_counter_elapsed_ms >= 0 && llabs(pm_counter_elapsed_ms - (int64_t)timeout_ms) <= 1
+	       pm_counter_elapsed_ms >= 0 &&
+			       llabs(pm_counter_elapsed_ms - (int64_t)timeout_ms) <= 1 &&
+			       !pm_dlps_missed
 		       ? "PASS"
 		       : "FAIL",
 	       pm_counter_elapsed_ms, timeout_ms);
@@ -615,7 +634,7 @@ static int shell_pm_test_latch(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(sh);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #if defined(CONFIG_COUNTER_CAPTURE) && defined(CONFIG_GPIO)
 	int toggles = argc > 1 ? (int)strtoul(argv[1], NULL, 10) : 10;
@@ -680,7 +699,7 @@ static int shell_pm_test_latch(const struct shell *sh, size_t argc, char **argv)
 	}
 
 	printf("[%lld] latch test %s: %d edges captured, %d expected\n", k_uptime_get(),
-	       count == toggles ? "PASS" : "FAIL", count, toggles);
+	       count == toggles && !pm_dlps_missed ? "PASS" : "FAIL", count, toggles);
 #endif /* CONFIG_COUNTER_CAPTURE && CONFIG_GPIO */
 
 	return 0;
@@ -747,7 +766,7 @@ static int shell_pm_test_gpio(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(sh);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 	int debounce_ms = argc > 1 ? (int)strtoul(argv[1], NULL, 10) : 8;
 	uint32_t timeout_ms = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 10) : 0;
@@ -787,7 +806,8 @@ static int shell_pm_test_gpio(const struct shell *sh, size_t argc, char **argv)
 	gpio_pin_interrupt_configure_dt(&gpio_test_in, GPIO_INT_DISABLE);
 
 	printf("[%lld] gpio test %s: %d callbacks, %d rounds woken, 4 expected\n", k_uptime_get(),
-	       rounds == 4 && irq_count == 4 ? "PASS" : "FAIL", irq_count, rounds);
+	       rounds == 4 && irq_count == 4 && !pm_dlps_missed ? "PASS" : "FAIL", irq_count,
+	       rounds);
 
 #if defined(CONFIG_GPIO_BEE)
 	gpio_pin_configure_dt(&gpio_test_in, GPIO_INPUT | GPIO_PULL_UP);
@@ -806,7 +826,7 @@ static int shell_pm_test_pwm(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #ifdef CONFIG_PWM
 	uint32_t period;
@@ -873,7 +893,7 @@ static int shell_pm_test_lppwm(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #ifdef CONFIG_PWM
 	uint32_t period;
@@ -990,7 +1010,7 @@ static int shell_pm_test_spi(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #ifdef CONFIG_SPI
 	printf("[%lld] connect MOSI pin to the MISO of the SPI\n", k_uptime_get());
@@ -1011,7 +1031,8 @@ static int shell_pm_test_spi(const struct shell *sh, size_t argc, char **argv)
 		return 0;
 	}
 
-	printf("[%lld] spi test PASS: 2 loops matched, 2 expected\n", k_uptime_get());
+	printf("[%lld] spi test %s: 2 loops matched, 2 expected\n", k_uptime_get(),
+	       !pm_dlps_missed ? "PASS" : "FAIL");
 
 #endif /* CONFIG_SPI */
 
@@ -1050,7 +1071,9 @@ static void test_rtc_alarm_cb(const struct device *dev, uint16_t id, void *user_
 
 	/* The alarm only has second resolution */
 	printf("[%lld] rtc test %s: %lldms, %ums expected\n", now_ms,
-	       llabs(elapsed_ms - (int64_t)(rtc_timeout_ms / 1000 * 1000)) <= 5 ? "PASS" : "FAIL",
+	       llabs(elapsed_ms - (int64_t)(rtc_timeout_ms / 1000 * 1000)) <= 5 && !pm_dlps_missed
+		       ? "PASS"
+		       : "FAIL",
 	       elapsed_ms, rtc_timeout_ms / 1000 * 1000);
 
 #if defined(BEE_PM_TEST_DLPS_CB)
@@ -1064,7 +1087,7 @@ __maybe_unused static int shell_pm_test_rtc(const struct shell *sh, size_t argc,
 {
 	ARG_UNUSED(sh);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #ifdef CONFIG_RTC
 	uint32_t timeout_ms = 2000; /* default 2000 ms */
@@ -1145,7 +1168,7 @@ static int shell_pm_test_qdec(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #if defined(CONFIG_SENSOR) && defined(CONFIG_QDEC_BEE)
 
@@ -1220,7 +1243,9 @@ static int shell_pm_test_qdec(const struct shell *sh, size_t argc, char **argv)
 
 		printf("[%lld] qdec test %s: %d callbacks, %d positions matched, %d expected\n",
 		       k_uptime_get(),
-		       qdec_cb_count == PM_QDEC_STEPS && matched == PM_QDEC_STEPS ? "PASS" : "FAIL",
+		       qdec_cb_count == PM_QDEC_STEPS && matched == PM_QDEC_STEPS && !pm_dlps_missed
+			       ? "PASS"
+			       : "FAIL",
 		       qdec_cb_count, matched, PM_QDEC_STEPS);
 	}
 #endif
@@ -1269,7 +1294,7 @@ static int shell_pm_test_generate_waveform_qdec(const struct shell *sh, size_t a
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #if defined(CONFIG_SENSOR) && defined(CONFIG_QDEC_BEE)
 	/* false = forward (A first), true = reverse (B first) */
@@ -1345,7 +1370,7 @@ static int shell_pm_test_i2c(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #ifdef CONFIG_I2C
 	int val_before;
@@ -1377,7 +1402,8 @@ static int shell_pm_test_i2c(const struct shell *sh, size_t argc, char **argv)
 
 	/* 0x5a and 0xa5 are the bytes written before and after DLPS */
 	printf("[%lld] i2c test %s: 0x%x 0x%x, 0x5a 0xa5 expected\n", k_uptime_get(),
-	       val_before == 0x5a && val_after == 0xa5 ? "PASS" : "FAIL", val_before, val_after);
+	       val_before == 0x5a && val_after == 0xa5 && !pm_dlps_missed ? "PASS" : "FAIL",
+	       val_before, val_after);
 
 #endif /* CONFIG_I2C */
 
@@ -1443,7 +1469,7 @@ static int shell_pm_test_adc(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 #ifdef CONFIG_ADC
 	if (adc_channels_count < 1) {
@@ -1487,8 +1513,10 @@ static int shell_pm_test_adc(const struct shell *sh, size_t argc, char **argv)
 
 	/* The channel pad is tied to GND, INVALID_ADC_VALUE marks a failed read */
 	printf("[%lld] adc test %s: %d %d, 0..499 expected\n", k_uptime_get(),
-	       val_before >= 0 && val_before < 500 && val_after >= 0 && val_after < 500 ? "PASS"
-											: "FAIL",
+	       val_before >= 0 && val_before < 500 && val_after >= 0 && val_after < 500 &&
+			       !pm_dlps_missed
+		       ? "PASS"
+		       : "FAIL",
 	       val_before, val_after);
 
 #endif /* CONFIG_ADC */
@@ -1631,7 +1659,7 @@ static int shell_pm_test_can(const struct shell *sh, size_t argc, char **argv)
 	int filter_id;
 	int ret;
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 	if (!can_dev) {
 		printf("CAN device not found\n");
@@ -1775,7 +1803,7 @@ static int shell_pm_test_can(const struct shell *sh, size_t argc, char **argv)
 	can_stop(can_dev);
 
 	printf("[%lld] can test %s: %d errors, 0 expected\n", k_uptime_get(),
-	       can_errors == 0 ? "PASS" : "FAIL", can_errors);
+	       can_errors == 0 && !pm_dlps_missed ? "PASS" : "FAIL", can_errors);
 
 #endif /* CONFIG_CAN */
 
@@ -1929,7 +1957,7 @@ static int shell_pm_test_ir_tx(const struct shell *sh, size_t argc, char **argv)
 	int sent = 0;
 	int ret;
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 	if (!ir_dev) {
 		printf("IR device not found\n");
@@ -1963,7 +1991,7 @@ static int shell_pm_test_ir_tx(const struct shell *sh, size_t argc, char **argv)
 	}
 
 	printf("[%lld] ir_tx test %s: %d frames sent, %d expected\n", k_uptime_get(),
-	       sent == frames ? "PASS" : "FAIL", sent, frames);
+	       sent == frames && !pm_dlps_missed ? "PASS" : "FAIL", sent, frames);
 #endif /* CONFIG_IR */
 
 	return 0;
@@ -1978,7 +2006,7 @@ static int shell_pm_test_ir_rx(const struct shell *sh, size_t argc, char **argv)
 	int matched = 0;
 	int ret;
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 	if (!ir_dev) {
 		printf("IR device not found\n");
@@ -2006,7 +2034,7 @@ static int shell_pm_test_ir_rx(const struct shell *sh, size_t argc, char **argv)
 		}
 
 		errors = ir_check_frame();
-		pm_test_print_wakeup_count();
+		pm_test_print_wakeup_count_awake();
 		printf("frame %d: %u symbols, %d mismatched\n", i, ir_sym_cnt, errors);
 		matched += errors == 0;
 
@@ -2017,7 +2045,7 @@ static int shell_pm_test_ir_rx(const struct shell *sh, size_t argc, char **argv)
 	ir_rx_disable(ir_dev, NULL);
 
 	printf("[%lld] ir_rx test %s: %d frames matched, %d expected\n", k_uptime_get(),
-	       matched == frames ? "PASS" : "FAIL", matched, frames);
+	       matched == frames && !pm_dlps_missed ? "PASS" : "FAIL", matched, frames);
 #endif /* CONFIG_IR */
 
 	return 0;
@@ -2140,7 +2168,7 @@ static int shell_pm_test_i2s_rx(const struct shell *sh, size_t argc, char **argv
 	uint32_t sent = 0;
 	int ret;
 
-	pm_test_print_wakeup_count();
+	pm_test_start();
 
 	if (!i2s_dev || !codec_dev) {
 		printf("I2S or codec device not found\n");
@@ -2185,7 +2213,7 @@ static int shell_pm_test_i2s_rx(const struct shell *sh, size_t argc, char **argv
 
 	pm_test_print_wakeup_count();
 	printf("[%lld] i2s_rx test %s: %u bytes sent, %u expected, error %d\n", k_uptime_get(),
-	       ret == 0 ? "PASS" : "FAIL", sent, expected, ret);
+	       ret == 0 && !pm_dlps_missed ? "PASS" : "FAIL", sent, expected, ret);
 #endif /* BEE_PM_TEST_I2S_RX */
 
 	return 0;
