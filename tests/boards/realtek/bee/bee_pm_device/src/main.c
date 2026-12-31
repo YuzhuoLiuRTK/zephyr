@@ -123,12 +123,31 @@ extern void (*platform_pm_register_callback_func_with_priority)(void *cb_func,
 
 #endif
 
-/* Print the number of times the system came out of a low power state */
+/* Print the number of times the system came out of a low power state. With
+ * PCK-600 the kernel idle enters DLPS on its own, so the count has to grow
+ * from one print to the next, otherwise the system did not enter DLPS.
+ */
 #if defined(CONFIG_REALTEK_BEE_HAS_PCK600)
-#define pm_test_print_wakeup_count()                                                               \
-	printf("[%lld] wakeup_count=%d\n", k_uptime_get(), pck600_system_get_wakeup_count(NULL))
+static void pm_test_print_wakeup_count(void)
+{
+	static uint32_t last_count;
+	static bool have_last;
+	uint32_t count = pck600_system_get_wakeup_count(NULL);
+
+	printf("[%lld] wakeup_count=%d\n", k_uptime_get(), count);
+
+	if (have_last && count <= last_count) {
+		printf("[%lld] wakeup_count %u not above %u: no DLPS, FAIL\n", k_uptime_get(), count,
+		       last_count);
+	}
+
+	last_count = count;
+	have_last = true;
+}
 #else
-#define pm_test_print_wakeup_count()
+static inline void pm_test_print_wakeup_count(void)
+{
+}
 #endif
 
 /* Device declarations */
